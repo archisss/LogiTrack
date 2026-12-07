@@ -1176,8 +1176,34 @@ async function startServer() {
           ? catalogConcepts.map(c => ({ ...c, precioUnitario: 0 }))
           : catalogConcepts;
 
+      // Optimize payload for CLIENT by stripping heavy authorization fileDataUrl payloads upfront
+      // (loaded on demand when clicking a provider in the Authorization column)
+      const safeProviders =
+        authUser.role === 'CLIENT'
+          ? providers.map(p => {
+              const docs = (p.autorizacionesDocumentos?.length
+                ? p.autorizacionesDocumentos
+                : p.autorizacionDocumento
+                ? [p.autorizacionDocumento]
+                : []
+              ).map(doc => ({
+                id: doc.id,
+                fileName: doc.fileName,
+                fileType: doc.fileType,
+                descripcion: doc.descripcion,
+                uploadedAt: doc.uploadedAt,
+                hasFile: Boolean(doc.fileDataUrl),
+              }));
+              return {
+                ...p,
+                autorizacionDocumento: docs[0] || undefined,
+                autorizacionesDocumentos: docs,
+              };
+            })
+          : providers;
+
       res.json({
-        providers,
+        providers: safeProviders,
         clients,
         catalogConcepts: safeCatalogConcepts,
         serviceLocations,
@@ -1197,6 +1223,48 @@ async function startServer() {
       res.json(providers);
     } catch (err: any) {
       res.status(500).json({ error: 'Error al obtener transportistas', details: err.message });
+    }
+  });
+
+  // On-demand provider authorization documents (lazy-loaded by Client Portal popup)
+  app.get('/api/providers/:id/authorizations', async (req: Request, res: Response) => {
+    try {
+      const authUser = await getAuthUser(req);
+      if (!authUser) return res.status(401).json({ error: 'Autenticación requerida' });
+
+      const provider = await dbGetProviderById(req.params.id);
+      if (!provider) {
+        return res.status(404).json({ error: 'Transportista no encontrado' });
+      }
+
+      if (authUser.role === 'PROVIDER' && authUser.entityId !== provider.id) {
+        return res.status(403).json({ error: 'No tiene permisos para consultar autorizaciones de otro transportista' });
+      }
+
+      if (authUser.role === 'CLIENT') {
+        const allOrders = await dbGetOrders();
+        const hasAssignedOrder = allOrders.some(
+          o => o.clienteId === authUser.entityId && o.proveedorId === provider.id
+        );
+        if (!hasAssignedOrder) {
+          return res.status(403).json({ error: 'No tiene permisos para consultar autorizaciones de este transportista' });
+        }
+      }
+
+      const docs = provider.autorizacionesDocumentos?.length
+        ? provider.autorizacionesDocumentos
+        : provider.autorizacionDocumento
+        ? [provider.autorizacionDocumento]
+        : [];
+
+      res.json({
+        providerId: provider.id,
+        providerNombre: provider.nombre,
+        providerRfc: provider.rfc,
+        documents: docs,
+      });
+    } catch (err: any) {
+      res.status(500).json({ error: 'Error al obtener autorizaciones del transportista', details: err.message });
     }
   });
 
@@ -1947,6 +2015,97 @@ async function startServer() {
     }
   });
 
+  // Update order concepts (Admin Only)
+  app.put('/api/orders/:id/concepts', async (req: Request, res: Response) => {
+    try {
+      const authUser = await getAuthUser(req);
+      if (!authUser) return res.status(401).json({ error: 'Autenticación requerida' });
+      if (authUser.role !== 'ADMIN') {
+        return res.status(403).json({ error: 'Solo el administrador puede modificar los conceptos de una orden' });
+      }
+
+      const order = await dbGetOrderById(req.params.id);
+      if (!order) {
+        return res.status(404).json({ error: 'Orden no encontrada' });
+      }
+      if (order.estado === 'FINALIZADO') {
+        return res.status(400).json({ error: 'No se pueden modificar conceptos de una orden finalizada. Reabra la orden primero.' });
+      }
+
+      const { conceptos } = req.body;
+      if (!conceptos || !Array.isArray(conceptos) || conceptos.length === 0) {
+        return res.status(400).json({ error: 'La orden debe contener al menos un concepto válido' });
+      }
+
+      for (const c of conceptos) {
+        if (!c || !c.descripcion || String(c.descripcion).trim().length === 0) {
+          return res.status(400).json({ error: 'La descripción es obligatoria para cada concepto' });
+        }
+        const qty = Number(c.cantidadOrdenada ?? c.cantidad);
+        if (!Number.isFinite(qty) || qty <= 0) {
+          return res.status(400).json({ error: `La cantidad del concepto "${String(c.descripcion).trim()}" debe ser mayor a 0` });
+        }
+        const pu = Number(c.precioUnitario ?? 0);
+        if (!Number.isFinite(pu) || pu < 0) {
+          return res.status(400).json({ error: `El precio unitario de "${String(c.descripcion).trim()}" no puede ser negativo` });
+        }
+      }
+
+      const prevTotal = order.costoTotalCliente;
+      const prevCount = order.conceptos.length;
+
+      const sanitizedConceptos: ItemConcept[] = conceptos.map((c: any, idx: number) => {
+        const cantidad = new Decimal(Number(c.cantidadOrdenada ?? c.cantidad))
+          .toDecimalPlaces(2, Decimal.ROUND_HALF_UP)
+          .toNumber();
+        const precioUnitario = new Decimal(Number(c.precioUnitario ?? 0))
+          .toDecimalPlaces(2, Decimal.ROUND_HALF_UP)
+          .toNumber();
+        const importe = calculateItemImporte(cantidad, precioUnitario);
+        return {
+          id: c.id ? String(c.id) : `item-${Date.now()}-${idx}`,
+          item: c.item ? String(c.item).trim() : '',
+          unidad: String(c.unidad || 'ST').trim().toUpperCase() || 'ST',
+          descripcion: String(c.descripcion).trim(),
+          cantidad,
+          cantidadOrdenada: cantidad,
+          precioUnitario,
+          importe,
+          observaciones:
+            c.observaciones && String(c.observaciones).trim()
+              ? String(c.observaciones).trim()
+              : undefined,
+        };
+      });
+
+      const totals = calculateOrderTotals(sanitizedConceptos, order.costoProveedor);
+      order.conceptos = sanitizedConceptos;
+      order.subtotalCliente = totals.subtotalCliente;
+      order.costoTotalCliente = totals.costoTotalCliente;
+      order.utilidadEstimada = totals.utilidadEstimada;
+
+      addHistory(order, {
+        action: 'MODIFICACION_CONCEPTOS',
+        prevStatus: order.estado,
+        newStatus: order.estado,
+        user: authUser.email,
+        role: authUser.role,
+        comment: `Conceptos de la orden actualizados por administrador (${prevCount} -> ${sanitizedConceptos.length} concepto(s)). Total cliente: $${prevTotal.toFixed(2)} -> $${totals.costoTotalCliente.toFixed(2)} MXN.`,
+        details: {
+          conceptosAnteriores: prevCount,
+          conceptosNuevos: sanitizedConceptos.length,
+          totalAnterior: prevTotal,
+          totalNuevo: totals.costoTotalCliente,
+        },
+      });
+
+      const updated = await dbUpdateOrder(order);
+      res.json(sanitizeOrderByRole(updated, authUser.role));
+    } catch (err: any) {
+      res.status(500).json({ error: 'Error al actualizar conceptos de la orden', details: err.message });
+    }
+  });
+
   // Start process (Provider or Admin preview)
   app.post('/api/orders/:id/start-process', async (req: Request, res: Response) => {
     try {
@@ -2179,6 +2338,12 @@ async function startServer() {
         order.manifiestoActual.reviewedAt = nowIso;
         order.manifestReviewedAt = nowIso;
 
+        order.manifiestos = order.manifiestos.map(m =>
+          m.version === order.manifiestoActual!.version || m.isCurrent
+            ? { ...m, ...order.manifiestoActual! }
+            : m
+        );
+
         addHistory(order, {
           action: 'RECHAZO_MANIFIESTO',
           user: authUser.email,
@@ -2197,6 +2362,12 @@ async function startServer() {
         order.manifiestoActual.reviewedBy = authUser.email;
         order.manifiestoActual.reviewedAt = nowIso;
         order.manifestReviewedAt = nowIso;
+
+        order.manifiestos = order.manifiestos.map(m =>
+          m.version === order.manifiestoActual!.version || m.isCurrent
+            ? { ...m, ...order.manifiestoActual! }
+            : m
+        );
 
         addHistory(order, {
           action: 'APROBACION_MANIFIESTO',

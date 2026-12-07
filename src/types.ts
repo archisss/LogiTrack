@@ -100,6 +100,7 @@ export interface ProviderAuthorizationDoc {
   fileName: string;
   fileType?: string; // pdf | image
   fileDataUrl?: string;
+  hasFile?: boolean;
   descripcion?: string; // Campo opcional para describir la autorización
   uploadedAt: string;
 }

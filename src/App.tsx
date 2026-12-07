@@ -320,6 +320,7 @@ export default function App() {
         currentUserRole={effectiveRole}
         providers={providers}
         clients={clients}
+        catalogConcepts={catalogConcepts}
         onOrderUpdated={loadOrders}
       />
 

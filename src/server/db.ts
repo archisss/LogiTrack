@@ -442,6 +442,23 @@ function mapRowToServiceLocation(row: any): ServiceLocation {
 
 // Map database row to Order object
 function mapRowToOrder(row: any): Order {
+  const parsedManifests: any[] = Array.isArray(row.manifiestos)
+    ? row.manifiestos
+    : JSON.parse(row.manifiestos || '[]');
+  const parsedCurrent = row.manifiesto_actual
+    ? typeof row.manifiesto_actual === 'object'
+      ? row.manifiesto_actual
+      : JSON.parse(row.manifiesto_actual)
+    : null;
+
+  const syncedManifests = parsedCurrent
+    ? parsedManifests.map((m) =>
+        m.version === parsedCurrent.version || (m.isCurrent && parsedCurrent.isCurrent)
+          ? { ...m, ...parsedCurrent }
+          : m
+      )
+    : parsedManifests;
+
   return {
     id: row.id,
     numeroPedido: row.numero_pedido || row.folio,
@@ -475,8 +492,8 @@ function mapRowToOrder(row: any): Order {
     manifestReviewedAt: row.manifest_reviewed_at ? (row.manifest_reviewed_at instanceof Date ? row.manifest_reviewed_at.toISOString() : row.manifest_reviewed_at) : null,
     invoicedAt: row.invoiced_at ? (row.invoiced_at instanceof Date ? row.invoiced_at.toISOString() : row.invoiced_at) : null,
     finalizedAt: row.finalized_at ? (row.finalized_at instanceof Date ? row.finalized_at.toISOString() : row.finalized_at) : null,
-    manifiestos: Array.isArray(row.manifiestos) ? row.manifiestos : JSON.parse(row.manifiestos || '[]'),
-    manifiestoActual: row.manifiesto_actual ? (typeof row.manifiesto_actual === 'object' ? row.manifiesto_actual : JSON.parse(row.manifiesto_actual)) : null,
+    manifiestos: syncedManifests,
+    manifiestoActual: parsedCurrent,
     historial: Array.isArray(row.historial) ? row.historial : JSON.parse(row.historial || '[]'),
   };
 }

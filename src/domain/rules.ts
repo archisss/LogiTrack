@@ -220,14 +220,24 @@ export function sanitizeOrderByRole(order: Order, role: Role, currentEntityId?: 
     if (order.clienteId !== currentEntityId) {
       return null;
     }
+    const approvedList = order.manifiestos.filter(m => m.status === 'APPROVED');
+    const approvedCurrent =
+      order.manifiestoActual?.status === 'APPROVED' ? order.manifiestoActual : null;
+    if (
+      approvedCurrent &&
+      !approvedList.some(m => m.version === approvedCurrent.version)
+    ) {
+      approvedList.push(approvedCurrent);
+    }
+
     // El cliente nunca debe visualizar el costo interno del proveedor ni la utilidad estimada
     return {
       ...order,
       costoProveedor: null,
       utilidadEstimada: null,
       // Solo puede consultar manifiestos APROBADOS
-      manifiestos: order.manifiestos.filter(m => m.status === 'APPROVED'),
-      manifiestoActual: order.manifiestoActual?.status === 'APPROVED' ? order.manifiestoActual : null,
+      manifiestos: approvedList,
+      manifiestoActual: approvedCurrent,
     };
   }
 

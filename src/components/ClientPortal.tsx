@@ -1,17 +1,22 @@
 import React, { useState, useMemo } from 'react';
 import {
   Building2,
-  Download,
   CheckCircle,
   Clock,
   ShieldCheck,
   Search,
   ExternalLink,
   FileCheck,
+  FileText,
+  Image as ImageIcon,
+  Truck,
+  AlertCircle,
+  X,
 } from 'lucide-react';
-import type { Order, Client, Provider, ManifestDocument } from '../types.ts';
+import type { Order, Client, Provider, ManifestDocument, ProviderAuthorizationDoc } from '../types.ts';
 import { calculateSla } from '../domain/rules.ts';
 import { StatusBadge, SlaBadge } from './StatusBadge.tsx';
+import { apiFetch } from '../utils/api.ts';
 
 interface ClientPortalProps {
   orders: Order[];
@@ -19,8 +24,21 @@ interface ClientPortalProps {
   providers: Provider[];
   activeClientId: string;
   onSelectClient: (clientId: string) => void;
-  onSelectOrder: (order: Order) => void;
+  onSelectOrder?: (order: Order) => void;
   isAdminPreview?: boolean;
+}
+
+interface ProviderAuthModalState {
+  id: string;
+  nombre: string;
+  rfc?: string;
+}
+
+interface CachedProviderAuths {
+  loading: boolean;
+  error?: string;
+  rfc?: string;
+  docs: ProviderAuthorizationDoc[];
 }
 
 export const ClientPortal: React.FC<ClientPortalProps> = ({
@@ -29,11 +47,15 @@ export const ClientPortal: React.FC<ClientPortalProps> = ({
   providers,
   activeClientId,
   onSelectClient,
-  onSelectOrder,
   isAdminPreview = false,
 }) => {
   const [searchTerm, setSearchTerm] = useState('');
   const [statusFilter, setStatusFilter] = useState('TODOS');
+  const [clientNotice, setClientNotice] = useState<string | null>(null);
+
+  // Lazy-loaded provider authorizations cache & popup modal state
+  const [authModalProvider, setAuthModalProvider] = useState<ProviderAuthModalState | null>(null);
+  const [authDocsCache, setAuthDocsCache] = useState<Record<string, CachedProviderAuths>>({});
 
   const activeClient = clients.find((c) => c.id === activeClientId) || clients[0];
 
@@ -48,6 +70,7 @@ export const ClientPortal: React.FC<ClientPortalProps> = ({
       const matchesSearch =
         (o.numeroPedido && o.numeroPedido.toLowerCase().includes(searchTerm.toLowerCase())) ||
         o.folio.toLowerCase().includes(searchTerm.toLowerCase()) ||
+        (o.proveedorNombre && o.proveedorNombre.toLowerCase().includes(searchTerm.toLowerCase())) ||
         (o.numeroRecepcion && o.numeroRecepcion.toLowerCase().includes(searchTerm.toLowerCase())) ||
         (o.numeroFacturacion && o.numeroFacturacion.toLowerCase().includes(searchTerm.toLowerCase()));
 
@@ -89,13 +112,62 @@ export const ClientPortal: React.FC<ClientPortalProps> = ({
     }
   };
 
-  const handleOpenManifest = (order: Order, manifest: ManifestDocument) => {
+  const handleOpenManifest = (manifest: ManifestDocument) => {
+    setClientNotice(null);
     if (manifest.fileDataUrl && !manifest.fileDataUrl.includes('[mock-secure-doc')) {
       openDocumentInNewTab(manifest.fileDataUrl, manifest.fileName);
       return;
     }
-    onSelectOrder(order);
+    setClientNotice(
+      `El manifiesto "${manifest.fileName}" aún no cuenta con un archivo PDF o imagen adjunto para abrir en una nueva pestaña.`
+    );
   };
+
+  const handleOpenProviderAuthModal = async (
+    providerId: string,
+    providerNombre: string,
+    providerRfc?: string
+  ) => {
+    setAuthModalProvider({ id: providerId, nombre: providerNombre, rfc: providerRfc });
+
+    const cached = authDocsCache[providerId];
+    if (cached && !cached.error) {
+      return;
+    }
+
+    setAuthDocsCache((prev) => ({
+      ...prev,
+      [providerId]: { loading: true, rfc: providerRfc, docs: [] },
+    }));
+
+    try {
+      const res = await apiFetch(`/api/providers/${encodeURIComponent(providerId)}/authorizations`);
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || 'No se pudieron cargar las autorizaciones del transportista');
+      }
+      setAuthDocsCache((prev) => ({
+        ...prev,
+        [providerId]: {
+          loading: false,
+          rfc: data.providerRfc || providerRfc,
+          docs: Array.isArray(data.documents) ? data.documents : [],
+        },
+      }));
+    } catch (err: any) {
+      setAuthDocsCache((prev) => ({
+        ...prev,
+        [providerId]: {
+          loading: false,
+          error: err.message || 'Error al cargar las autorizaciones',
+          rfc: providerRfc,
+          docs: [],
+        },
+      }));
+    }
+  };
+
+  const currentModalAuthState = authModalProvider ? authDocsCache[authModalProvider.id] : undefined;
 
   return (
     <div className="space-y-6">
@@ -153,13 +225,26 @@ export const ClientPortal: React.FC<ClientPortalProps> = ({
         <span className="text-[11px] text-slate-400 font-mono">RFC: {activeClient?.rfc}</span>
       </div>
 
+      {/* Inline Notice */}
+      {clientNotice && (
+        <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-amber-800 text-xs font-semibold flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <AlertCircle className="h-4 w-4 shrink-0" />
+            <span>{clientNotice}</span>
+          </div>
+          <button onClick={() => setClientNotice(null)} className="text-amber-700 hover:text-amber-900">
+            ✕
+          </button>
+        </div>
+      )}
+
       {/* Search and Filters Bar */}
       <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-xs flex flex-wrap items-center justify-between gap-3">
         <div className="flex-1 min-w-[240px] relative">
           <Search className="absolute left-3 top-2.5 h-4 w-4 text-slate-400" />
           <input
             type="text"
-            placeholder="Buscar por número de pedido, número de recepción o factura..."
+            placeholder="Buscar por número de pedido, proveedor, número de recepción o factura..."
             value={searchTerm}
             onChange={(e) => setSearchTerm(e.target.value)}
             className="w-full text-xs rounded-xl border border-slate-300 pl-9 pr-3 py-2 bg-slate-50/50 focus:bg-white focus:outline-none focus:ring-1 focus:ring-indigo-500"
@@ -195,39 +280,31 @@ export const ClientPortal: React.FC<ClientPortalProps> = ({
                 <th className="py-3 px-4">Nº Recepción</th>
                 <th className="py-3 px-4">Nº Factura</th>
                 <th className="py-3 px-4 text-right">Total Cobrado</th>
-                <th className="py-3 px-4 text-center">Acciones</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
               {filteredOrders.length === 0 ? (
                 <tr>
-                  <td colSpan={9} className="py-10 text-center text-slate-400">
+                  <td colSpan={8} className="py-10 text-center text-slate-400">
                     No se encontraron órdenes registradas para esta empresa cliente.
                   </td>
                 </tr>
               ) : (
                 filteredOrders.map((o) => {
                   const sla = calculateSla(o);
-                  const approvedManifest = o.manifiestos.find((m) => m.status === 'APPROVED');
+                  const approvedManifest =
+                    o.manifiestoActual?.status === 'APPROVED'
+                      ? o.manifiestoActual
+                      : [...o.manifiestos].reverse().find((m) => m.status === 'APPROVED');
                   const assignedProvider = o.proveedorId
                     ? providers.find((p) => p.id === o.proveedorId)
                     : undefined;
-                  const authDocs = assignedProvider
-                    ? assignedProvider.autorizacionesDocumentos?.length
-                      ? assignedProvider.autorizacionesDocumentos
-                      : assignedProvider.autorizacionDocumento
-                      ? [assignedProvider.autorizacionDocumento]
-                      : []
-                    : [];
+                  const providerDisplayName = assignedProvider?.nombre || o.proveedorNombre;
 
                   return (
-                    <tr
-                      key={o.id}
-                      onClick={() => onSelectOrder(o)}
-                      className="hover:bg-slate-50/80 cursor-pointer transition group"
-                    >
+                    <tr key={o.id} className="hover:bg-slate-50/80 transition">
                       <td className="py-3 px-4">
-                        <div className="font-mono font-bold text-slate-900 group-hover:text-indigo-600 transition">
+                        <div className="font-mono font-bold text-slate-900">
                           {o.numeroPedido || o.folio}
                         </div>
                         <div className="text-[10px] text-slate-400">
@@ -244,7 +321,7 @@ export const ClientPortal: React.FC<ClientPortalProps> = ({
                       </td>
 
                       {/* Columna Manifiesto */}
-                      <td className="py-3 px-4" onClick={(e) => e.stopPropagation()}>
+                      <td className="py-3 px-4">
                         {approvedManifest ? (
                           <div className="space-y-1">
                             <div className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-800 border border-emerald-200 text-[10px] font-semibold">
@@ -254,9 +331,9 @@ export const ClientPortal: React.FC<ClientPortalProps> = ({
                             <div>
                               <button
                                 type="button"
-                                onClick={() => handleOpenManifest(o, approvedManifest)}
+                                onClick={() => handleOpenManifest(approvedManifest)}
                                 className="inline-flex items-center gap-1 text-[11px] font-bold text-indigo-600 hover:text-indigo-800 underline"
-                                title="Abrir manifiesto (PDF o Imagen)"
+                                title={`Abrir ${approvedManifest.fileName} en una nueva pestaña`}
                               >
                                 <ExternalLink className="h-3 w-3 shrink-0" />
                                 <span>Abrir Manifiesto</span>
@@ -271,41 +348,27 @@ export const ClientPortal: React.FC<ClientPortalProps> = ({
                         )}
                       </td>
 
-                      {/* Columna Autorización */}
-                      <td className="py-3 px-4" onClick={(e) => e.stopPropagation()}>
-                        {authDocs.length > 0 ? (
-                          <div className="space-y-1">
-                            {authDocs.map((doc, idx) => (
-                              <div key={doc.id || `${doc.fileName}-${idx}`}>
-                                {doc.fileDataUrl ? (
-                                  <button
-                                    type="button"
-                                    onClick={() => openDocumentInNewTab(doc.fileDataUrl!, doc.fileName, doc.fileType)}
-                                    className="inline-flex items-center gap-1 text-[11px] font-bold text-indigo-600 hover:text-indigo-800 underline text-left"
-                                    title={doc.descripcion || doc.fileName}
-                                  >
-                                    <ExternalLink className="h-3 w-3 shrink-0" />
-                                    <span className="truncate max-w-[160px]">
-                                      {doc.descripcion || doc.fileName}
-                                    </span>
-                                  </button>
-                                ) : (
-                                  <span
-                                    className="inline-flex items-center gap-1 text-[11px] text-slate-600"
-                                    title={doc.descripcion || doc.fileName}
-                                  >
-                                    <FileCheck className="h-3 w-3 text-slate-400 shrink-0" />
-                                    <span className="truncate max-w-[160px]">
-                                      {doc.descripcion || doc.fileName}
-                                    </span>
-                                  </span>
-                                )}
-                              </div>
-                            ))}
-                          </div>
+                      {/* Columna Autorización: muestra nombre del proveedor; al dar clic abre ventana emergente con sus autorizaciones */}
+                      <td className="py-3 px-4">
+                        {o.proveedorId && providerDisplayName ? (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              handleOpenProviderAuthModal(
+                                o.proveedorId!,
+                                providerDisplayName,
+                                assignedProvider?.rfc
+                              )
+                            }
+                            className="inline-flex items-center gap-1.5 text-left text-[11px] font-bold text-indigo-700 hover:text-indigo-900 bg-indigo-50/70 hover:bg-indigo-100/80 border border-indigo-200 px-2.5 py-1 rounded-lg transition"
+                            title="Ver autorizaciones del transportista"
+                          >
+                            <Truck className="h-3.5 w-3.5 text-indigo-600 shrink-0" />
+                            <span className="max-w-[180px] truncate">{providerDisplayName}</span>
+                          </button>
                         ) : (
                           <div className="text-[11px] text-slate-400 italic">
-                            Sin autorización
+                            Sin asignar
                           </div>
                         )}
                       </td>
@@ -321,28 +384,6 @@ export const ClientPortal: React.FC<ClientPortalProps> = ({
                       <td className="py-3 px-4 text-right font-mono font-bold text-slate-900 text-sm">
                         ${o.costoTotalCliente.toLocaleString('es-MX', { minimumFractionDigits: 2 })}
                       </td>
-
-                      <td className="py-3 px-4 text-center">
-                        <div className="inline-flex items-center gap-1.5" onClick={(e) => e.stopPropagation()}>
-                          <button
-                            onClick={() => onSelectOrder(o)}
-                            className="px-2.5 py-1 bg-slate-100 hover:bg-indigo-600 hover:text-white text-slate-700 font-bold rounded-lg text-xs transition"
-                          >
-                            Ver Detalle
-                          </button>
-
-                          {approvedManifest && (
-                            <button
-                              onClick={() => handleOpenManifest(o, approvedManifest)}
-                              className="px-2 py-1 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 rounded-lg text-xs font-bold transition flex items-center gap-1"
-                              title="Abrir o descargar manifiesto certificado"
-                            >
-                              <Download className="h-3 w-3" />
-                              Ver
-                            </button>
-                          )}
-                        </div>
-                      </td>
                     </tr>
                   );
                 })
@@ -351,11 +392,125 @@ export const ClientPortal: React.FC<ClientPortalProps> = ({
           </table>
         </div>
 
-        <div className="bg-slate-50 px-4 py-3 border-t border-slate-200 text-xs text-slate-500 flex justify-between items-center">
+        <div className="bg-slate-50 px-4 py-3 border-t border-slate-200 text-xs text-slate-500 flex flex-wrap justify-between items-center gap-2">
           <span>Mostrando {filteredOrders.length} de {clientOrders.length} órdenes</span>
-          <span className="italic">Haga clic en cualquier fila para inspeccionar el desglose de conceptos</span>
+          <span className="italic">
+            Haga clic en Abrir Manifiesto o en el nombre del proveedor en Autorización para consultar documentos
+          </span>
         </div>
       </div>
+
+      {/* Ventana Emergente: Autorizaciones del Transportista (carga bajo demanda) */}
+      {authModalProvider && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-xs p-4">
+          <div className="bg-white rounded-2xl shadow-2xl w-full max-w-xl max-h-[85vh] flex flex-col border border-slate-200 overflow-hidden">
+            {/* Modal Header */}
+            <div className="bg-slate-900 text-white px-5 py-4 flex items-center justify-between border-b border-slate-800">
+              <div className="flex items-center gap-3 min-w-0">
+                <div className="p-2 bg-indigo-600/30 rounded-xl border border-indigo-500/40 text-indigo-300 shrink-0">
+                  <FileCheck className="h-5 w-5" />
+                </div>
+                <div className="min-w-0">
+                  <h3 className="text-sm font-bold text-white truncate">
+                    Autorizaciones de {authModalProvider.nombre}
+                  </h3>
+                  <p className="text-[11px] text-slate-400 font-mono">
+                    {currentModalAuthState?.rfc || authModalProvider.rfc
+                      ? `RFC: ${currentModalAuthState?.rfc || authModalProvider.rfc}`
+                      : 'Documentos oficiales del transportista'}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setAuthModalProvider(null)}
+                className="p-1.5 text-slate-400 hover:text-white rounded-lg hover:bg-slate-800 transition"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            {/* Modal Body */}
+            <div className="p-5 overflow-y-auto flex-1 space-y-3">
+              {currentModalAuthState?.loading ? (
+                <div className="py-10 text-center">
+                  <div className="inline-block h-7 w-7 animate-spin rounded-full border-3 border-solid border-indigo-600 border-r-transparent mb-2" />
+                  <p className="text-xs font-semibold text-slate-500">
+                    Cargando autorizaciones del transportista...
+                  </p>
+                </div>
+              ) : currentModalAuthState?.error ? (
+                <div className="p-3 bg-red-50 border border-red-200 text-red-700 text-xs font-semibold rounded-xl flex items-center gap-2">
+                  <AlertCircle className="h-4 w-4 shrink-0" />
+                  <span>{currentModalAuthState.error}</span>
+                </div>
+              ) : !currentModalAuthState || currentModalAuthState.docs.length === 0 ? (
+                <div className="py-8 text-center text-slate-400 text-xs border border-dashed border-slate-200 rounded-xl bg-slate-50/50">
+                  Este transportista aún no cuenta con documentos de autorización cargados.
+                </div>
+              ) : (
+                <div className="space-y-2.5">
+                  {currentModalAuthState.docs.map((doc, idx) => {
+                    const isPdf =
+                      doc.fileType?.includes('pdf') || doc.fileName.toLowerCase().endsWith('.pdf');
+                    return (
+                      <div
+                        key={doc.id || `${doc.fileName}-${idx}`}
+                        className="p-3.5 rounded-xl border border-slate-200 bg-slate-50/60 flex flex-wrap items-center justify-between gap-3"
+                      >
+                        <div className="flex items-start gap-3 flex-1 min-w-[200px]">
+                          <div className="p-2 rounded-lg bg-indigo-50 text-indigo-600 border border-indigo-100 shrink-0">
+                            {isPdf ? <FileText className="h-4 w-4" /> : <ImageIcon className="h-4 w-4" />}
+                          </div>
+                          <div className="min-w-0">
+                            <div className="text-xs font-bold text-slate-900 break-words">
+                              {doc.fileName}
+                            </div>
+                            {doc.descripcion && (
+                              <div className="text-[11px] text-slate-700 mt-0.5">
+                                {doc.descripcion}
+                              </div>
+                            )}
+                            <div className="text-[10px] text-slate-400 mt-1">
+                              Subido: {new Date(doc.uploadedAt).toLocaleString('es-MX')}
+                            </div>
+                          </div>
+                        </div>
+
+                        {doc.fileDataUrl ? (
+                          <button
+                            type="button"
+                            onClick={() => openDocumentInNewTab(doc.fileDataUrl!, doc.fileName, doc.fileType)}
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold shadow-xs transition shrink-0"
+                          >
+                            <ExternalLink className="h-3.5 w-3.5" />
+                            <span>Ver Archivo</span>
+                          </button>
+                        ) : (
+                          <span className="text-[11px] text-slate-400 italic shrink-0">
+                            Sin archivo adjunto
+                          </span>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
+            {/* Modal Footer */}
+            <div className="bg-slate-50 px-5 py-3 border-t border-slate-200 flex justify-end">
+              <button
+                type="button"
+                onClick={() => setAuthModalProvider(null)}
+                className="px-4 py-1.5 bg-slate-800 hover:bg-slate-700 text-white rounded-lg text-xs font-semibold transition"
+              >
+                Cerrar
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

@@ -21,11 +21,26 @@ import {
   Phone,
   Eye,
   Download,
+  Edit2,
+  Plus,
+  Trash2,
+  Save,
+  X,
 } from 'lucide-react';
-import type { Order, Provider, Client, Role, OrderStatus, ManifestDocument } from '../types.ts';
-import { calculateSla, canFinalizeOrder } from '../domain/rules.ts';
+import type { Order, Provider, Client, Role, OrderStatus, ManifestDocument, CatalogConcept } from '../types.ts';
+import { calculateSla, canFinalizeOrder, calculateItemImporte } from '../domain/rules.ts';
 import { StatusBadge, ManifestBadge, SlaBadge } from './StatusBadge.tsx';
 import { apiFetch } from '../utils/api.ts';
+
+interface EditableConceptRow {
+  id: string;
+  item: string;
+  unidad: string;
+  descripcion: string;
+  cantidadInput: string;
+  precioUnitarioInput: string;
+  observaciones: string;
+}
 
 interface OrderDetailModalProps {
   order: Order | null;
@@ -34,6 +49,7 @@ interface OrderDetailModalProps {
   currentUserRole: Role;
   providers: Provider[];
   clients: Client[];
+  catalogConcepts?: CatalogConcept[];
   onOrderUpdated: () => void;
 }
 
@@ -44,6 +60,7 @@ export const OrderDetailModal: React.FC<OrderDetailModalProps> = ({
   currentUserRole,
   providers,
   clients,
+  catalogConcepts = [],
   onOrderUpdated,
 }) => {
   const [activeTab, setActiveTab] = useState<'operacion' | 'manifiesto' | 'historial'>('operacion');
@@ -69,6 +86,12 @@ export const OrderDetailModal: React.FC<OrderDetailModalProps> = ({
   const [manifestFileDataUrl, setManifestFileDataUrl] = useState<string | null>(null);
   const [manifestFileError, setManifestFileError] = useState<string | null>(null);
 
+  // Admin-only Concept Editing states
+  const [isEditingConcepts, setIsEditingConcepts] = useState<boolean>(false);
+  const [editableConcepts, setEditableConcepts] = useState<EditableConceptRow[]>([]);
+  const [catalogPickId, setCatalogPickId] = useState<string>('');
+  const [conceptEditError, setConceptEditError] = useState<string | null>(null);
+
   // Keep form fields synced when a different order is selected or updated
   React.useEffect(() => {
     if (order) {
@@ -87,6 +110,10 @@ export const OrderDetailModal: React.FC<OrderDetailModalProps> = ({
       setManifestFileSize('');
       setManifestFileDataUrl(null);
       setManifestFileError(null);
+      setIsEditingConcepts(false);
+      setEditableConcepts([]);
+      setCatalogPickId('');
+      setConceptEditError(null);
       setFeedback(null);
     }
   }, [
@@ -123,6 +150,160 @@ export const OrderDetailModal: React.FC<OrderDetailModalProps> = ({
 
   // Sum of precio total across concepts
   const totalConceptsSum = order.conceptos.reduce((acc, c) => acc + (c.importe || 0), 0);
+
+  const isAdminOnly = currentUserRole === 'ADMIN';
+
+  const handleStartEditConcepts = () => {
+    if (!isAdminOnly || isFinalized) return;
+    setEditableConcepts(
+      order.conceptos.map((c, idx) => ({
+        id: c.id || `item-${Date.now()}-${idx}`,
+        item: c.item || '',
+        unidad: c.unidad || 'ST',
+        descripcion: c.descripcion || '',
+        cantidadInput: String(c.cantidadOrdenada ?? c.cantidad ?? 1),
+        precioUnitarioInput: String(c.precioUnitario ?? 0),
+        observaciones: c.observaciones || '',
+      }))
+    );
+    setCatalogPickId('');
+    setConceptEditError(null);
+    setIsEditingConcepts(true);
+  };
+
+  const handleCancelEditConcepts = () => {
+    setIsEditingConcepts(false);
+    setEditableConcepts([]);
+    setCatalogPickId('');
+    setConceptEditError(null);
+  };
+
+  const handleUpdateEditableConcept = (
+    idx: number,
+    field: keyof EditableConceptRow,
+    value: string
+  ) => {
+    setEditableConcepts((prev) =>
+      prev.map((row, i) => (i === idx ? { ...row, [field]: value } : row))
+    );
+  };
+
+  const handleAddBlankConcept = () => {
+    setEditableConcepts((prev) => [
+      ...prev,
+      {
+        id: `item-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        item: '',
+        unidad: 'ST',
+        descripcion: '',
+        cantidadInput: '1.00',
+        precioUnitarioInput: '0',
+        observaciones: '',
+      },
+    ]);
+  };
+
+  const handleAddFromCatalog = (catId: string) => {
+    setCatalogPickId(catId);
+    if (!catId) return;
+    const cat = catalogConcepts.find((c) => c.id === catId);
+    if (!cat) return;
+    setEditableConcepts((prev) => [
+      ...prev,
+      {
+        id: `item-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        item: cat.item || '',
+        unidad: cat.unidad || 'ST',
+        descripcion: cat.descripcion,
+        cantidadInput: '1.00',
+        precioUnitarioInput: String(cat.precioUnitario ?? 0),
+        observaciones: cat.observaciones || '',
+      },
+    ]);
+    setCatalogPickId('');
+  };
+
+  const handleRemoveEditableConcept = (idx: number) => {
+    if (editableConcepts.length <= 1) {
+      setConceptEditError('La orden debe mantener al menos un concepto.');
+      return;
+    }
+    setConceptEditError(null);
+    setEditableConcepts((prev) => prev.filter((_, i) => i !== idx));
+  };
+
+  const handleSaveConcepts = async () => {
+    if (!isAdminOnly) return;
+    setConceptEditError(null);
+
+    if (editableConcepts.length === 0) {
+      setConceptEditError('Debe existir al menos un concepto en la orden.');
+      return;
+    }
+
+    for (let i = 0; i < editableConcepts.length; i++) {
+      const row = editableConcepts[i];
+      if (!row.descripcion.trim()) {
+        setConceptEditError(`La descripción del concepto #${i + 1} es obligatoria.`);
+        return;
+      }
+      const qty = parseFloat(row.cantidadInput);
+      if (isNaN(qty) || qty <= 0) {
+        setConceptEditError(`La cantidad de "${row.descripcion.trim()}" debe ser mayor a 0.`);
+        return;
+      }
+      const pu = parseFloat(row.precioUnitarioInput);
+      if (isNaN(pu) || pu < 0) {
+        setConceptEditError(`El precio unitario de "${row.descripcion.trim()}" no puede ser negativo.`);
+        return;
+      }
+    }
+
+    setLoading(true);
+    setFeedback(null);
+    try {
+      const payload = {
+        conceptos: editableConcepts.map((row) => {
+          const qty = parseFloat(row.cantidadInput);
+          const pu = parseFloat(row.precioUnitarioInput);
+          return {
+            id: row.id,
+            item: row.item.trim(),
+            unidad: row.unidad.trim().toUpperCase() || 'ST',
+            descripcion: row.descripcion.trim(),
+            cantidad: qty,
+            cantidadOrdenada: qty,
+            precioUnitario: pu,
+            observaciones: row.observaciones.trim() || undefined,
+          };
+        }),
+      };
+
+      const res = await apiFetch(`/api/orders/${order.id}/concepts`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Error al actualizar los conceptos');
+
+      setIsEditingConcepts(false);
+      setEditableConcepts([]);
+      setFeedback({ type: 'success', message: 'Conceptos y totales de la orden actualizados correctamente.' });
+      onOrderUpdated();
+    } catch (err: any) {
+      setConceptEditError(err.message);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const editableTotalSum = editableConcepts.reduce((acc, row) => {
+    const qty = parseFloat(row.cantidadInput);
+    const pu = parseFloat(row.precioUnitarioInput);
+    if (isNaN(qty) || isNaN(pu)) return acc;
+    return acc + calculateItemImporte(qty, pu);
+  }, 0);
 
   // Handlers
   const handleAssignProvider = async (e: React.FormEvent) => {
@@ -471,93 +652,307 @@ export const OrderDetailModal: React.FC<OrderDetailModalProps> = ({
               <div className={`${canOperate ? 'lg:col-span-2' : ''} space-y-6`}>
                 {/* Desglose de Conceptos con formato reglamentario solicitado */}
                 <div className="bg-white rounded-2xl border border-slate-200 shadow-xs overflow-hidden">
-                  <div className="bg-slate-50 px-5 py-3 border-b border-slate-200 flex items-center justify-between">
+                  <div className="bg-slate-50 px-5 py-3 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
                     <span className="text-xs font-bold text-slate-800 uppercase tracking-wider">
                       Desglose de Conceptos de la Orden
                     </span>
-                    <span className="text-[11px] text-slate-500 font-mono">
-                      {order.conceptos.length} concepto(s)
-                    </span>
+                    <div className="flex items-center gap-2.5">
+                      <span className="text-[11px] text-slate-500 font-mono">
+                        {isEditingConcepts ? editableConcepts.length : order.conceptos.length} concepto(s)
+                      </span>
+                      {isAdminOnly && !isEditingConcepts && (
+                        <button
+                          type="button"
+                          onClick={handleStartEditConcepts}
+                          disabled={isFinalized}
+                          title={
+                            isFinalized
+                              ? 'Reabra la orden para editar conceptos'
+                              : 'Agregar o modificar conceptos de la orden'
+                          }
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-bold bg-indigo-50 text-indigo-700 border border-indigo-200 hover:bg-indigo-100 disabled:opacity-50 disabled:cursor-not-allowed transition"
+                        >
+                          <Edit2 className="h-3 w-3" />
+                          Editar
+                        </button>
+                      )}
+                    </div>
                   </div>
 
-                  <div className="overflow-x-auto">
-                    <table className="w-full text-left border-collapse text-xs">
-                      <thead>
-                        <tr className="bg-slate-100/70 border-b border-slate-200 text-slate-600 font-black text-[10px] uppercase tracking-wider">
-                          <th className="py-2.5 px-3 text-right">CANTIDAD ORDENADA</th>
-                          <th className="py-2.5 px-3">UNIDAD</th>
-                          <th className="py-2.5 px-3">ITEM</th>
-                          <th className="py-2.5 px-3">DESCRIPCIÓN</th>
-                          {showConceptPrices && (
-                            <>
-                              <th className="py-2.5 px-3 text-right">PRECIO UNITARIO</th>
-                              <th className="py-2.5 px-3 text-right">PRECIO TOTAL</th>
-                            </>
-                          )}
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-slate-100">
-                        {order.conceptos.map((c, idx) => {
-                          const cantidadFormatted = (c.cantidadOrdenada ?? c.cantidad ?? 0).toFixed(2);
-                          const unidadVal = c.unidad || 'ST';
-                          const itemVal = c.item || '-';
-                          const descVal = c.descripcion;
-                          const precioUnitFormatted = `$ ${c.precioUnitario.toLocaleString('es-MX', {
-                            minimumFractionDigits: 2,
-                            maximumFractionDigits: 2,
-                          })}`;
-                          const precioTotalFormatted = `$ ${c.importe.toLocaleString('es-MX', {
-                            minimumFractionDigits: 2,
-                            maximumFractionDigits: 2,
-                          })}`;
+                  {isEditingConcepts && isAdminOnly ? (
+                    <div className="p-4 space-y-3 bg-indigo-50/30">
+                      {conceptEditError && (
+                        <div className="p-2.5 bg-red-50 border border-red-200 text-red-700 text-xs font-semibold rounded-xl flex items-center gap-2">
+                          <AlertCircle className="h-4 w-4 shrink-0" />
+                          <span>{conceptEditError}</span>
+                        </div>
+                      )}
+
+                      {/* Quick add toolbar */}
+                      <div className="flex flex-wrap items-center justify-between gap-2 bg-white p-3 rounded-xl border border-slate-200">
+                        <div className="flex-1 min-w-[200px]">
+                          <select
+                            value={catalogPickId}
+                            onChange={(e) => handleAddFromCatalog(e.target.value)}
+                            className="w-full text-xs rounded-lg border border-slate-300 px-2.5 py-1.5 bg-slate-50 text-slate-800 focus:outline-none focus:ring-1 focus:ring-indigo-500"
+                          >
+                            <option value="">+ Agregar desde Catálogo de Conceptos...</option>
+                            {catalogConcepts.map((cat) => (
+                              <option key={cat.id} value={cat.id}>
+                                {cat.descripcion} ({cat.unidad}) - ${cat.precioUnitario.toFixed(2)} MXN
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={handleAddBlankConcept}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold transition shadow-xs"
+                        >
+                          <Plus className="h-3.5 w-3.5" />
+                          Agregar Concepto Libre
+                        </button>
+                      </div>
+
+                      {/* Editable concept rows */}
+                      <div className="space-y-2.5">
+                        {editableConcepts.map((row, idx) => {
+                          const qtyNum = parseFloat(row.cantidadInput);
+                          const puNum = parseFloat(row.precioUnitarioInput);
+                          const rowImporte =
+                            !isNaN(qtyNum) && !isNaN(puNum) ? calculateItemImporte(qtyNum, puNum) : 0;
 
                           return (
-                            <tr key={c.id || idx} className="hover:bg-slate-50/60 transition">
-                              <td className="py-2.5 px-3 text-right font-mono font-medium text-slate-700">
-                                {cantidadFormatted}
-                              </td>
-                              <td className="py-2.5 px-3 font-mono font-bold text-slate-800">
-                                {unidadVal}
-                              </td>
-                              <td className="py-2.5 px-3 font-mono text-slate-500">
-                                {itemVal}
-                              </td>
-                              <td className="py-2.5 px-3 font-semibold text-slate-900">
-                                <div>{descVal}</div>
-                                {c.observaciones && (
-                                  <div className="mt-1 text-[11px] text-amber-900 bg-amber-50 px-2 py-1 rounded-md border border-amber-200 font-normal">
-                                    <span className="font-bold text-amber-800">Observaciones:</span> {c.observaciones}
-                                  </div>
-                                )}
-                              </td>
-                              {showConceptPrices && (
-                                <>
-                                  <td className="py-2.5 px-3 text-right font-mono text-slate-700">
-                                    {precioUnitFormatted}
-                                  </td>
-                                  <td className="py-2.5 px-3 text-right font-mono font-bold text-slate-900">
-                                    {precioTotalFormatted}
-                                  </td>
-                                </>
-                              )}
-                            </tr>
+                            <div
+                              key={row.id}
+                              className="bg-white p-3 rounded-xl border border-slate-200 space-y-2 shadow-2xs"
+                            >
+                              <div className="grid grid-cols-12 gap-2 items-end text-xs">
+                                <div className="col-span-4 sm:col-span-2">
+                                  <label className="block text-[10px] font-bold text-slate-600 uppercase mb-1">
+                                    Cantidad *
+                                  </label>
+                                  <input
+                                    type="number"
+                                    step="0.01"
+                                    min="0.01"
+                                    value={row.cantidadInput}
+                                    onChange={(e) =>
+                                      handleUpdateEditableConcept(idx, 'cantidadInput', e.target.value)
+                                    }
+                                    className="w-full text-xs rounded-lg border border-slate-300 px-2 py-1.5 text-right font-mono bg-white [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none focus:outline-none focus:ring-1 focus:ring-indigo-500"
+                                  />
+                                </div>
+
+                                <div className="col-span-4 sm:col-span-2">
+                                  <label className="block text-[10px] font-bold text-slate-600 uppercase mb-1">
+                                    Unidad *
+                                  </label>
+                                  <input
+                                    type="text"
+                                    value={row.unidad}
+                                    onChange={(e) =>
+                                      handleUpdateEditableConcept(idx, 'unidad', e.target.value.toUpperCase())
+                                    }
+                                    className="w-full text-xs rounded-lg border border-slate-300 px-2 py-1.5 font-mono font-bold uppercase text-center bg-white focus:outline-none focus:ring-1 focus:ring-indigo-500"
+                                  />
+                                </div>
+
+                                <div className="col-span-4 sm:col-span-1">
+                                  <label className="block text-[10px] font-bold text-slate-600 uppercase mb-1">
+                                    Item
+                                  </label>
+                                  <input
+                                    type="text"
+                                    placeholder="-"
+                                    value={row.item}
+                                    onChange={(e) =>
+                                      handleUpdateEditableConcept(idx, 'item', e.target.value)
+                                    }
+                                    className="w-full text-xs rounded-lg border border-slate-300 px-2 py-1.5 font-mono bg-white focus:outline-none focus:ring-1 focus:ring-indigo-500"
+                                  />
+                                </div>
+
+                                <div className="col-span-12 sm:col-span-4">
+                                  <label className="block text-[10px] font-bold text-slate-600 uppercase mb-1">
+                                    Descripción *
+                                  </label>
+                                  <input
+                                    type="text"
+                                    placeholder="Descripción del concepto..."
+                                    value={row.descripcion}
+                                    onChange={(e) =>
+                                      handleUpdateEditableConcept(idx, 'descripcion', e.target.value)
+                                    }
+                                    className="w-full text-xs rounded-lg border border-slate-300 px-2.5 py-1.5 font-medium bg-white focus:outline-none focus:ring-1 focus:ring-indigo-500"
+                                  />
+                                </div>
+
+                                <div className="col-span-6 sm:col-span-2">
+                                  <label className="block text-[10px] font-bold text-slate-600 uppercase mb-1">
+                                    P. Unitario
+                                  </label>
+                                  <input
+                                    type="number"
+                                    step="0.01"
+                                    min="0"
+                                    value={row.precioUnitarioInput}
+                                    onChange={(e) =>
+                                      handleUpdateEditableConcept(idx, 'precioUnitarioInput', e.target.value)
+                                    }
+                                    className="w-full text-xs rounded-lg border border-slate-300 px-2 py-1.5 text-right font-mono bg-white [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none focus:outline-none focus:ring-1 focus:ring-indigo-500"
+                                  />
+                                </div>
+
+                                <div className="col-span-6 sm:col-span-1 flex items-center justify-end gap-1 pb-0.5">
+                                  <button
+                                    type="button"
+                                    onClick={() => handleRemoveEditableConcept(idx)}
+                                    disabled={editableConcepts.length <= 1}
+                                    title={
+                                      editableConcepts.length <= 1
+                                        ? 'Debe quedar al menos 1 concepto'
+                                        : 'Eliminar concepto'
+                                    }
+                                    className="p-1.5 rounded-lg text-red-600 hover:bg-red-50 disabled:opacity-30 disabled:cursor-not-allowed transition"
+                                  >
+                                    <Trash2 className="h-4 w-4" />
+                                  </button>
+                                </div>
+                              </div>
+
+                              <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                                <div className="flex-1 min-w-[200px]">
+                                  <input
+                                    type="text"
+                                    placeholder="Observaciones (opcional)..."
+                                    value={row.observaciones}
+                                    onChange={(e) =>
+                                      handleUpdateEditableConcept(idx, 'observaciones', e.target.value)
+                                    }
+                                    className="w-full text-[11px] rounded-lg border border-slate-200 px-2.5 py-1 bg-slate-50/70 focus:bg-white focus:outline-none focus:ring-1 focus:ring-indigo-500 text-slate-700"
+                                  />
+                                </div>
+                                <div className="text-xs font-mono font-bold text-slate-800 shrink-0">
+                                  Total: $ {rowImporte.toLocaleString('es-MX', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                                </div>
+                              </div>
+                            </div>
                           );
                         })}
-                      </tbody>
-                      {showConceptPrices && (
-                        <tfoot>
-                          <tr className="bg-slate-50 border-t-2 border-slate-300 font-bold text-xs">
-                            <td colSpan={4} className="py-3 px-3 text-right text-slate-700 uppercase tracking-wider">
-                              Costo total la suma del Precio Total:
-                            </td>
-                            <td colSpan={2} className="py-3 px-3 text-right font-mono text-base font-black text-indigo-700">
-                              $ {totalConceptsSum.toLocaleString('es-MX', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
-                            </td>
+                      </div>
+
+                      {/* Footer actions */}
+                      <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-indigo-200">
+                        <div className="text-xs font-bold text-slate-700">
+                          Nuevo Total Orden:{' '}
+                          <span className="font-mono text-base font-black text-indigo-700">
+                            $ {editableTotalSum.toLocaleString('es-MX', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                          </span>
+                        </div>
+
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={handleCancelEditConcepts}
+                            disabled={loading}
+                            className="inline-flex items-center gap-1 px-3 py-1.5 border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 rounded-xl text-xs font-semibold transition"
+                          >
+                            <X className="h-3.5 w-3.5" />
+                            Cancelar
+                          </button>
+                          <button
+                            type="button"
+                            onClick={handleSaveConcepts}
+                            disabled={loading}
+                            className="inline-flex items-center gap-1.5 px-4 py-1.5 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white rounded-xl text-xs font-bold shadow-xs transition"
+                          >
+                            <Save className="h-3.5 w-3.5" />
+                            {loading ? 'Guardando...' : 'Guardar Cambios'}
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-left border-collapse text-xs">
+                        <thead>
+                          <tr className="bg-slate-100/70 border-b border-slate-200 text-slate-600 font-black text-[10px] uppercase tracking-wider">
+                            <th className="py-2.5 px-3 text-right">CANTIDAD ORDENADA</th>
+                            <th className="py-2.5 px-3">UNIDAD</th>
+                            <th className="py-2.5 px-3">ITEM</th>
+                            <th className="py-2.5 px-3">DESCRIPCIÓN</th>
+                            {showConceptPrices && (
+                              <>
+                                <th className="py-2.5 px-3 text-right">PRECIO UNITARIO</th>
+                                <th className="py-2.5 px-3 text-right">PRECIO TOTAL</th>
+                              </>
+                            )}
                           </tr>
-                        </tfoot>
-                      )}
-                    </table>
-                  </div>
+                        </thead>
+                        <tbody className="divide-y divide-slate-100">
+                          {order.conceptos.map((c, idx) => {
+                            const cantidadFormatted = (c.cantidadOrdenada ?? c.cantidad ?? 0).toFixed(2);
+                            const unidadVal = c.unidad || 'ST';
+                            const itemVal = c.item || '-';
+                            const descVal = c.descripcion;
+                            const precioUnitFormatted = `$ ${c.precioUnitario.toLocaleString('es-MX', {
+                              minimumFractionDigits: 2,
+                              maximumFractionDigits: 2,
+                            })}`;
+                            const precioTotalFormatted = `$ ${c.importe.toLocaleString('es-MX', {
+                              minimumFractionDigits: 2,
+                              maximumFractionDigits: 2,
+                            })}`;
+
+                            return (
+                              <tr key={c.id || idx} className="hover:bg-slate-50/60 transition">
+                                <td className="py-2.5 px-3 text-right font-mono font-medium text-slate-700">
+                                  {cantidadFormatted}
+                                </td>
+                                <td className="py-2.5 px-3 font-mono font-bold text-slate-800">
+                                  {unidadVal}
+                                </td>
+                                <td className="py-2.5 px-3 font-mono text-slate-500">
+                                  {itemVal}
+                                </td>
+                                <td className="py-2.5 px-3 font-semibold text-slate-900">
+                                  <div>{descVal}</div>
+                                  {c.observaciones && (
+                                    <div className="mt-1 text-[11px] text-amber-900 bg-amber-50 px-2 py-1 rounded-md border border-amber-200 font-normal">
+                                      <span className="font-bold text-amber-800">Observaciones:</span> {c.observaciones}
+                                    </div>
+                                  )}
+                                </td>
+                                {showConceptPrices && (
+                                  <>
+                                    <td className="py-2.5 px-3 text-right font-mono text-slate-700">
+                                      {precioUnitFormatted}
+                                    </td>
+                                    <td className="py-2.5 px-3 text-right font-mono font-bold text-slate-900">
+                                      {precioTotalFormatted}
+                                    </td>
+                                  </>
+                                )}
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                        {showConceptPrices && (
+                          <tfoot>
+                            <tr className="bg-slate-50 border-t-2 border-slate-300 font-bold text-xs">
+                              <td colSpan={4} className="py-3 px-3 text-right text-slate-700 uppercase tracking-wider">
+                                Costo total la suma del Precio Total:
+                              </td>
+                              <td colSpan={2} className="py-3 px-3 text-right font-mono text-base font-black text-indigo-700">
+                                $ {totalConceptsSum.toLocaleString('es-MX', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                              </td>
+                            </tr>
+                          </tfoot>
+                        )}
+                      </table>
+                    </div>
+                  )}
                 </div>
 
                 {/* Ubicación para el Servicio (CEDI / División) asignado */}
